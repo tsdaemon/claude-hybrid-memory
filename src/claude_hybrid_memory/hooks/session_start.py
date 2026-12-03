@@ -487,6 +487,13 @@ def output(store: Path, cwd: Path, claude_md: Path = CLAUDE_MD, write: bool = Tr
             "nothing commits it and `mem restore` / `mem revert` cannot work. "
             "Offer the user the `memory-setup` skill."
         )
+    sync_log = store_git_dir(store) / "sync.log"
+    if sync_log.is_file() and sync_log.stat().st_size:
+        notes.append(
+            f"**Syncing the store with its `origin` failed** (`{sync_log}`), so it may be "
+            "behind or ahead of another machine. Read the log's tail and tell the user; "
+            "the next session start retries, and a pull that succeeds clears it."
+        )
 
     terr, all_t = territory_for(cwd, store)
     if terr and terr not in all_t:

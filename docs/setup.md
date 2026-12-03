@@ -63,6 +63,16 @@ of a server takes seconds. The post-tool hook reads PowerShell commands as it re
 ones. Checked on Windows 11 (2026-12-03): the full test suite, and `mem install` with all
 three hook checks.
 
+**Opt-in sync across machines** (this fork, not upstream, whose rule is that memory content
+never crosses machines). Setup never adds a remote. If the store's repository is given an
+`origin` (`git --git-dir ~/.claude/memory.git remote add origin <private repo>`, the one
+time `git` is run on it by hand), every machine with the plugin keeps the store in step:
+`bin/mem` pulls (`--rebase --autostash`) before the session-start hook and pushes what a
+failed push left behind, and `storegit.commit` pushes each commit in a detached process.
+Only the real store syncs, never a scratch or check copy. A failure goes to
+`~/.claude/memory.git/sync.log` and the session-start status names it. `MACHINE.md` holds
+this machine's facts, so gitignore it in a shared store and keep one per machine.
+
 ## The plugin
 
 The repo is both the plugin and its own marketplace (`.claude-plugin/plugin.json` and

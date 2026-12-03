@@ -187,9 +187,54 @@ def commit(root: Path, trigger: str, session: str = "", subject: str | None = No
         if c.returncode:
             return Result("failed", (c.stderr or c.stdout).strip())
         sha = _git(root, "rev-parse", "--short", "HEAD").stdout.strip()
+        push_async(root)
         return Result("committed", msg.split("\n", 1)[0], sha)
     except (OSError, subprocess.TimeoutExpired) as e:
         return Result("failed", str(e))
+
+
+SYNC_STORE = Path.home() / ".claude" / "memory"
+
+
+def syncs(root: Path) -> bool:
+    """Whether commits to `root` are pushed: the opt-in sync of bin/mem. Only the real store
+    (never a scratch or check copy, which may carry a copy of its repository and remote),
+    and only when its repository has an `origin` remote, which setup never adds."""
+    if os.environ.get("CLAUDE_MEMORY_STORE"):
+        return False
+    if os.path.realpath(root) != os.path.realpath(SYNC_STORE):
+        return False
+    try:
+        r = _git(root, "config", "--get", "remote.origin.url")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def push_async(root: Path) -> bool:
+    """Push HEAD to origin in a detached background process, so a hook never waits on the
+    network. A failure is appended to <store>.git/sync.log; the next session start retries."""
+    if not syncs(root):
+        return False
+    ssh = os.environ.get("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
+    detach = (
+        {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    try:
+        with open(_repo(root) / "sync.log", "ab") as log:
+            subprocess.Popen(
+                [*git_command(root), "push", "-q", "origin", "HEAD"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                env={**_env(), "GIT_SSH_COMMAND": ssh},
+                **detach,
+            )
+    except OSError:
+        return False
+    return True
 
 
 def passthrough(root: Path, *args: str) -> int:
