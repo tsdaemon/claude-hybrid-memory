@@ -73,8 +73,10 @@ A long session keeps up through the `prompt-sync` hook (in `bin/mem`'s sh, no ve
 prompt it names the memory files that changed since that session's last prompt, pulled or
 committed by another session here, since what it loaded at start may predate them; and at
 most every `MEM_SYNC_EVERY` seconds (default 600) it starts a pull in the background, whose
-changes the next prompt names, so no prompt waits on the network. The post-tool hook also
-drops a payload without the word `memory` in sh, before Python starts (~300 ms on Windows). Two machines append to the same monthly event log, so give
+changes the next prompt names, so no prompt waits on the network. Session start pulls in the
+background as well, after recording the session's HEAD, so its first prompt names what came
+in. The post-tool hook is `async` (it only logs, so Claude does not wait on it) and drops a
+payload without the word `memory` in sh, before Python starts (~300 ms on Windows). Two machines append to the same monthly event log, so give
 the store a `.gitattributes` with `events/*.jsonl merge=union`, or their rebases conflict there.
 Only the real store syncs, never a scratch or check copy. A failure goes to
 `~/.claude/memory.git/sync.log` and the session-start status names it. `MACHINE.md` holds

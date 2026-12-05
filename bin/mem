@@ -25,8 +25,8 @@ venv_mem() {
 }
 
 # Opt-in sync across machines: only when the store's repository has an `origin` remote, which
-# setup never adds. At session start, pull (rebase, autostash) so this session reads what other
-# machines wrote, then push anything a failed push left behind; storegit.commit pushes each new
+# setup never adds. Pull (rebase, autostash) so sessions read what other machines wrote, then
+# push anything a failed push left behind; storegit.commit pushes each new
 # commit. Only the real store: a scratch or check copy (CLAUDE_MEMORY_STORE) never syncs. Fails
 # open; a failure is kept in <store>.git/sync.log, and the session-start status says so.
 sync_store() {
@@ -51,8 +51,23 @@ sync_store() {
     rm -f "$log.new"
   fi
 }
+# At session start the pull runs in the background too, so no session waits on the network.
+# The session's HEAD before the pull goes to seen/<session id> (unless a resumed session already
+# has one), so its first prompt names what the pull brought (prompt-sync, below).
+payload=
 if [ "${1:-}" = hook ] && [ "${2:-}" = session-start ] && [ -z "${CLAUDE_MEMORY_STORE:-}" ]; then
-  sync_store
+  [ -t 0 ] || payload=$(cat)
+  gd="$HOME/.claude/memory.git"
+  if [ -d "$gd" ] && git --git-dir="$gd" config --get remote.origin.url >/dev/null 2>&1; then
+    sid=$(printf '%s\n' "$payload" |
+      sed -n 's/.*"session_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p' | head -n 1)
+    head=$(git --git-dir="$gd" rev-parse -q --verify HEAD 2>/dev/null)
+    if [ -n "$sid" ] && [ -n "$head" ] && ! [ -f "$gd/seen/$sid" ]; then
+      mkdir -p "$gd/seen" && printf '%s\n' "$head" > "$gd/seen/$sid"
+    fi
+    date +%s > "$gd/last-pull"
+    (sync_store) </dev/null >/dev/null 2>&1 &
+  fi
 fi
 
 # A long session reads memory from disk as it goes, so on each prompt it learns what changed in
@@ -100,7 +115,6 @@ fi
 # the hook can count as memory names a path containing "memory" (the store, a silo's
 # projects/<p>/memory), so a payload without that word is dropped here. A store or projects dir
 # set by env may be named otherwise: then everything goes through.
-payload=
 if [ "${1:-}" = hook ] && [ "${2:-}" = post-tool ] &&
   [ -z "${CLAUDE_MEMORY_STORE:-}${CLAUDE_PROJECTS_DIR:-}" ]; then
   payload=$(cat)

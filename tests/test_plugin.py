@@ -48,6 +48,8 @@ def test_hooks_json_runs_each_mem_hook_through_the_shim():
         # others fire constantly
         want = {"SessionStart": 60, "UserPromptSubmit": 15}.get(event, 10)
         assert hook["timeout"] == want
+        # post-tool only logs, and fires on every tool call: Claude need not wait for it
+        assert hook.get("async", False) == (event == "PostToolUse"), event
 
 
 def test_no_directory_a_plugin_would_misread():

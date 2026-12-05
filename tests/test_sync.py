@@ -99,12 +99,23 @@ def test_session_start_pulls_what_another_machine_pushed(tmp_path: Path):
         "HOME": str(home),
         "XDG_CACHE_HOME": str(tmp_path / "c"),
     }
+    start = json.dumps({"session_id": "s1", "source": "startup"})
     p = subprocess.run(
-        sh(f, "hook", "session-start"), capture_output=True, text=True, env=env, input=""
+        sh(f, "hook", "session-start"), capture_output=True, text=True, env=env, input=start
     )
     assert p.returncode == 0
-    assert (store / "standing" / "from-theseus.md").is_file()
+    # the pull runs in the background: the hook does not wait for it
+    _until(lambda: (store / "standing" / "from-theseus.md").is_file())
     assert not (storegit.git_dir(store) / "sync.log").exists()
+    # the session's first prompt names what the pull brought
+    p = subprocess.run(
+        sh(f, "hook", "prompt-sync"),
+        capture_output=True,
+        text=True,
+        env=env,
+        input=json.dumps({"session_id": "s1"}),
+    )
+    assert "standing/from-theseus.md" in p.stdout
 
 
 def test_a_failed_sync_is_said_at_session_start(tmp_path: Path):
