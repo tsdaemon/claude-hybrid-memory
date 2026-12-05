@@ -213,9 +213,15 @@ def syncs(root: Path) -> bool:
 
 def push_async(root: Path) -> bool:
     """Push HEAD to origin in a detached background process, so a hook never waits on the
-    network. A failure is appended to <store>.git/sync.log; the next session start retries."""
+    network. A failure is appended to <store>.git/sync.log; the next session start retries.
+
+    Run through bin/mem (MEM_SHIM_SYNCS set), it is left to the shim, which syncs after any
+    command that moved HEAD: pull first (resolving conflicts), then push. A bare push is
+    rejected whenever another machine pushed since this one last pulled."""
     if not syncs(root):
         return False
+    if os.environ.get("MEM_SHIM_SYNCS"):
+        return True
     ssh = os.environ.get("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
     detach = (
         {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}

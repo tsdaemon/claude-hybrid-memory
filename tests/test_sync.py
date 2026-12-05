@@ -324,7 +324,9 @@ def test_a_conflict_is_resolved_by_the_newer_side_and_reported(tmp_path: Path, l
     _commit_at(store, t + (100 if local_newer else 0), "local")
 
     gd = storegit.git_dir(store)
-    (gd / "last-pull").write_text(f"{int(time.time())}\n")  # this prompt must not pull yet
+    (gd / "last-pull").write_text(
+        f"{int(time.time())}\n", newline="\n"
+    )  # this prompt must not pull yet
     assert _prompt(tmp_path, home, "s1") == ""  # the session has seen this HEAD
     time.sleep(1.1)  # conflicts are reported if logged after the session's last prompt
     _start_and_settle(tmp_path, home, store, "s0")
@@ -340,3 +342,68 @@ def test_a_conflict_is_resolved_by_the_newer_side_and_reported(tmp_path: Path, l
     assert "standing/x.md (kept the " in ctx and "mem restore standing/x.md --from" in ctx
     assert "kept the newer version" in ctx
     assert "kept the" not in _prompt(tmp_path, home, "s1")  # said once
+
+
+def test_a_commit_after_another_machine_pushed_still_reaches_origin(tmp_path: Path):
+    home, store = _home_with_store(tmp_path)
+    bare = tmp_path / "origin.git"
+    with_origin(store, bare)
+    _other_machine_pushes(tmp_path, bare, "standing/from-theseus.md")
+    # a venv whose `mem` commits a new memory, as `mem commit` would, without pulling first
+    shim = shim_without_uv(tmp_path)
+    venv = tmp_path / "c" / "claude-hybrid-memory" / "venv"
+    (venv / "bin").mkdir(parents=True)
+    m = venv / "bin" / "mem"
+    g = f'git --git-dir "{storegit.git_dir(store).as_posix()}" --work-tree "{store.as_posix()}"'
+    m.write_text(
+        "#!/bin/sh\n"
+        f'echo y > "{(store / "standing-local.md").as_posix()}"\n'
+        f"{g} add -A && {g} -c user.email=t@t -c user.name=t commit -q -m local\n",
+        newline="\n",
+    )
+    m.chmod(0o755)
+    p = subprocess.run(
+        ["sh", "-c", 'cd "$1" && pwd -P', "sh", shim.parent.parent.as_posix()],
+        capture_output=True,
+        text=True,
+    )
+    (venv / ".plugin-root").write_text(p.stdout.strip() + "\n", newline="\n")
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CACHE_HOME": str(tmp_path / "c")}
+    r = subprocess.run(sh(shim, "commit"), capture_output=True, text=True, env=env, input="")
+    assert r.returncode == 0, r.stderr
+    assert "Not pushed yet" in r.stdout  # so a session does not report it as pushed
+    # the shim synced in the background: pulled the other machine's commit, then pushed
+    _until(lambda: remote_head(bare) == git(store, "rev-parse", "HEAD").strip())
+    assert (store / "standing" / "from-theseus.md").is_file()
+    files = plain_git("--git-dir", str(bare), "ls-tree", "-r", "--name-only", "main")
+    assert "standing-local.md" in files and "standing/from-theseus.md" in files
+
+
+def test_push_async_stands_down_when_the_shim_syncs(store: Path, tmp_path: Path, monkeypatch):
+    bare = tmp_path / "origin.git"
+    with_origin(store, bare)
+    before = remote_head(bare)
+    monkeypatch.setenv("MEM_SHIM_SYNCS", "1")
+    (store / "ROUTER.md").write_text("# router\nchanged\n", encoding="utf-8")
+    assert storegit.commit(store, "test").status == "committed"
+    time.sleep(0.5)
+    assert remote_head(bare) == before
+
+
+def test_a_failed_background_sync_is_told_on_the_next_prompt(tmp_path: Path):
+    home, store = _home_with_store(tmp_path)
+    bare = tmp_path / "origin.git"
+    with_origin(store, bare)
+    gd = storegit.git_dir(store)
+    (gd / "last-pull").write_text(
+        f"{int(time.time())}\n", newline="\n"
+    )  # no pull from these prompts
+    assert _prompt(tmp_path, home, "s1") == ""
+    time.sleep(1.1)  # mtimes in whole seconds on some filesystems
+    (gd / "sync.log").write_text(
+        " ! [rejected]        HEAD -> main (fetch first)\nhint: Updates were rejected\n",
+        encoding="utf-8",
+    )
+    ctx = json.loads(_prompt(tmp_path, home, "s1"))["hookSpecificOutput"]["additionalContext"]
+    assert "FAILED" in ctx and "fetch first" in ctx and "hint:" not in ctx
+    assert _prompt(tmp_path, home, "s1") == ""  # said once
