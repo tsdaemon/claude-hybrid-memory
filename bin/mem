@@ -34,6 +34,11 @@ sync_store() {
   gd="$st.git"
   [ -d "$gd" ] && command -v git >/dev/null 2>&1 || return 0
   git --git-dir="$gd" config --get remote.origin.url >/dev/null 2>&1 || return 0
+  # One sync at a time (sessions starting together would race on the rebase): a second one
+  # skips, since the running one brings the same commits. A lock older than 5 min is stale.
+  find "$gd/sync.lock" -maxdepth 0 -mmin +5 -exec rmdir {} \; 2>/dev/null
+  mkdir "$gd/sync.lock" 2>/dev/null || return 0
+  trap 'rmdir "$gd/sync.lock" 2>/dev/null' EXIT
   date +%s > "$gd/last-pull" 2>/dev/null
   log="$gd/sync.log"
   export GIT_TERMINAL_PROMPT=0
@@ -50,6 +55,7 @@ sync_store() {
     { date; cat "$log.new"; } >> "$log"
     rm -f "$log.new"
   fi
+  rmdir "$gd/sync.lock" 2>/dev/null
 }
 # At session start the pull runs in the background too, so no session waits on the network.
 # The session's HEAD before the pull goes to seen/<session id> (unless a resumed session already

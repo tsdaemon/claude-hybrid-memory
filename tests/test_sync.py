@@ -251,3 +251,29 @@ def test_post_tool_reaches_python_only_when_the_payload_names_memory(tmp_path: P
     # a store set by env may be named anything: everything goes through
     _hook(tmp_path, home, "post-tool", other, CLAUDE_MEMORY_STORE=str(tmp_path / "s"))
     assert other in log.read_text()
+
+
+def test_sessions_starting_together_do_not_race_on_the_pull(tmp_path: Path):
+    home, store = _home_with_store(tmp_path)
+    bare = tmp_path / "origin.git"
+    with_origin(store, bare)
+    _other_machine_pushes(tmp_path, bare, "standing/from-theseus.md")
+    f = shim_without_uv(tmp_path)
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CACHE_HOME": str(tmp_path / "c")}
+    procs = [
+        subprocess.Popen(
+            sh(f, "hook", "session-start"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            text=True,
+        )
+        for _ in range(3)
+    ]
+    for i, p in enumerate(procs):
+        p.communicate(json.dumps({"session_id": f"s{i}"}))
+    gd = storegit.git_dir(store)
+    _until(lambda: (store / "standing" / "from-theseus.md").is_file())
+    _until(lambda: not (gd / "sync.lock").exists())
+    assert not (gd / "sync.log").exists()
