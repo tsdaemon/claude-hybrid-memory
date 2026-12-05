@@ -69,10 +69,12 @@ never crosses machines). Setup never adds a remote. If the store's repository is
 time `git` is run on it by hand), every machine with the plugin keeps the store in step:
 `bin/mem` pulls (`--rebase --autostash`) before the session-start hook and pushes what a
 failed push left behind, and `storegit.commit` pushes each commit in a detached process.
-A long session pulls again on a prompt (the `prompt-sync` hook, in `bin/mem`'s sh so it costs
-nothing when it doesn't), at most every `MEM_SYNC_EVERY` seconds (default 600), and if the
-pull changed memory files it names them in the session's context, since what the session
-loaded at start may predate them. Two machines append to the same monthly event log, so give
+A long session keeps up through the `prompt-sync` hook (in `bin/mem`'s sh, no venv): on each
+prompt it names the memory files that changed since that session's last prompt, pulled or
+committed by another session here, since what it loaded at start may predate them; and at
+most every `MEM_SYNC_EVERY` seconds (default 600) it starts a pull in the background, whose
+changes the next prompt names, so no prompt waits on the network. The post-tool hook also
+drops a payload without the word `memory` in sh, before Python starts (~300 ms on Windows). Two machines append to the same monthly event log, so give
 the store a `.gitattributes` with `events/*.jsonl merge=union`, or their rebases conflict there.
 Only the real store syncs, never a scratch or check copy. A failure goes to
 `~/.claude/memory.git/sync.log` and the session-start status names it. `MACHINE.md` holds

@@ -55,34 +55,69 @@ if [ "${1:-}" = hook ] && [ "${2:-}" = session-start ] && [ -z "${CLAUDE_MEMORY_
   sync_store
 fi
 
-# A long session reads memory from disk as it goes, so it pulls again when the user sends a
-# prompt, at most every MEM_SYNC_EVERY seconds (default 600). If the pull brought memory
-# changes, the session is told which files changed: what it loaded at start (the always-loaded
-# layer, any file it read) may predate them. All in sh, no venv: this runs on every prompt.
+# A long session reads memory from disk as it goes, so on each prompt it learns what changed in
+# the store since its last prompt: commits pulled from another machine, or made by another
+# session here. Each session keeps the HEAD it last saw in <store>.git/seen/<session id>; the
+# first prompt only records it. The pull itself runs in the background, at most every
+# MEM_SYNC_EVERY seconds (default 600), so a prompt never waits on the network; what it brings
+# is reported on the next prompt. All in sh, no venv: this runs on every prompt.
 if [ "${1:-}" = hook ] && [ "${2:-}" = prompt-sync ]; then
   [ -z "${CLAUDE_MEMORY_STORE:-}" ] || exit 0
   gd="$HOME/.claude/memory.git"
   [ -d "$gd" ] || exit 0
+  sid=$(sed -n 's/.*"session_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p' | head -n 1)
+  # What changed since this session's last prompt, read before a pull starts below.
+  files=
+  head=$(git --git-dir="$gd" rev-parse -q --verify HEAD 2>/dev/null)
+  if [ -n "$sid" ] && [ -n "$head" ]; then
+    mkdir -p "$gd/seen"
+    seen=
+    [ -f "$gd/seen/$sid" ] && IFS= read -r seen < "$gd/seen/$sid"
+    printf '%s\n' "$head" > "$gd/seen/$sid"
+    if [ -n "$seen" ] && [ "$seen" != "$head" ]; then
+      files=$(git --git-dir="$gd" diff --name-only "$seen" "$head" 2>/dev/null |
+        grep -v '^events/' | head -n 20 | sed 's/[\\"]//g' | tr '\n' ' ')
+    fi
+  fi
   last=0
   [ -f "$gd/last-pull" ] && IFS= read -r last < "$gd/last-pull"
   case $last in '' | *[!0-9]*) last=0 ;; esac
-  [ $(($(date +%s) - last)) -ge "${MEM_SYNC_EVERY:-600}" ] || exit 0
-  before=$(git --git-dir="$gd" rev-parse -q --verify HEAD 2>/dev/null)
-  sync_store
-  after=$(git --git-dir="$gd" rev-parse -q --verify HEAD 2>/dev/null)
-  [ -n "$before" ] && [ -n "$after" ] && [ "$before" != "$after" ] || exit 0
-  files=$(git --git-dir="$gd" diff --name-only "$before" "$after" 2>/dev/null |
-    grep -v '^events/' | head -n 20 | sed 's/[\\"]//g' | tr '\n' ' ')
+  if [ $(($(date +%s) - last)) -ge "${MEM_SYNC_EVERY:-600}" ] &&
+    git --git-dir="$gd" config --get remote.origin.url >/dev/null 2>&1; then
+    date +%s > "$gd/last-pull"
+    (
+      sync_store
+      find "$gd/seen" -type f -mtime +7 -exec rm -f {} + 2>/dev/null
+    ) </dev/null >/dev/null 2>&1 &
+  fi
   [ -n "$files" ] || exit 0
-  msg="# MEMORY SYNC\\n\\nPulled memory another machine wrote into ~/.claude/memory; changed: $files\\n\\nThe always-loaded layer in your context and any memory file you read earlier predate this: re-read a changed file before relying on it."
+  msg="# MEMORY SYNC\\n\\nMemory in ~/.claude/memory changed since your last prompt (pulled from another machine, or written by another session here; skip your own): $files\\n\\nThe always-loaded layer in your context and any memory file you read earlier may predate this: re-read a changed file before relying on it."
   printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' "$msg"
   exit 0
 fi
 
+# PostToolUse fires on every tool call, and starting Python costs ~300 ms on Windows. Anything
+# the hook can count as memory names a path containing "memory" (the store, a silo's
+# projects/<p>/memory), so a payload without that word is dropped here. A store or projects dir
+# set by env may be named otherwise: then everything goes through.
+payload=
+if [ "${1:-}" = hook ] && [ "${2:-}" = post-tool ] &&
+  [ -z "${CLAUDE_MEMORY_STORE:-}${CLAUDE_PROJECTS_DIR:-}" ]; then
+  payload=$(cat)
+  case $payload in *memory*) ;; *) exit 0 ;; esac
+fi
+run_mem() {
+  if [ -n "$payload" ]; then
+    printf '%s\n' "$payload" | "$@"
+    exit $?
+  fi
+  exec "$@"
+}
+
 built=
 [ -f "$stamp" ] && IFS= read -r built < "$stamp"
 if [ "$built" = "$root" ] && m=$(venv_mem) && ! [ "$root/uv.lock" -nt "$stamp" ]; then
-  exec "$m" "$@"
+  run_mem "$m" "$@"
 fi
 
 is_hook=0
@@ -117,4 +152,4 @@ if ! m=$(venv_mem); then
   echo "mem: no mem entry point in $venv after \`uv sync\`" >&2
   exit 1
 fi
-exec "$m" "$@"
+run_mem "$m" "$@"

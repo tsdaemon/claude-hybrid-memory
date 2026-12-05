@@ -133,63 +133,110 @@ def _other_machine_pushes(tmp_path: Path, bare: Path, rel: str) -> None:
         plain_git("-C", str(other), *args)
 
 
-def _prompt_sync(
-    tmp_path: Path, home: Path, every: str | None = None
+def _hook(
+    tmp_path: Path, home: Path, name: str, payload: str, **env_extra: str
 ) -> subprocess.CompletedProcess:
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CACHE_HOME": str(tmp_path / "c")}
-    if every is not None:
-        env["MEM_SYNC_EVERY"] = every
+    env.update(env_extra)
     f = tmp_path / "plugin" / "bin" / "mem"
     if not f.exists():
         f = shim_without_uv(tmp_path)
     return subprocess.run(
-        sh(f, "hook", "prompt-sync"), capture_output=True, text=True, env=env, input="{}"
+        sh(f, "hook", name), capture_output=True, text=True, env=env, input=payload
     )
 
 
-def test_a_prompt_in_a_long_session_pulls_and_names_what_changed(tmp_path: Path):
+def _prompt(tmp_path: Path, home: Path, sid: str, **env: str) -> str:
+    p = _hook(tmp_path, home, "prompt-sync", json.dumps({"session_id": sid}), **env)
+    assert p.returncode == 0, p.stderr
+    return p.stdout
+
+
+def _until(cond, seconds: float = 10.0) -> None:
+    for _ in range(int(seconds / 0.05)):
+        if cond():
+            return
+        time.sleep(0.05)
+    raise AssertionError("timed out")
+
+
+def _home_with_store(tmp_path: Path) -> tuple[Path, Path]:
     home = tmp_path / "home"
     store = home / ".claude" / "memory"
     store.mkdir(parents=True)
     (store / "ROUTER.md").write_text("# router\n", encoding="utf-8", newline="\n")
+    return home, store
+
+
+def test_a_prompt_pulls_in_the_background_and_the_next_names_what_changed(tmp_path: Path):
+    home, store = _home_with_store(tmp_path)
     bare = tmp_path / "origin.git"
     with_origin(store, bare)
     _other_machine_pushes(tmp_path, bare, "standing/from-theseus.md")
     _other_machine_pushes(tmp_path, bare, "events/2026-12.jsonl")
 
-    p = _prompt_sync(tmp_path, home)  # no last-pull yet: due
-    assert p.returncode == 0
-    assert (store / "standing" / "from-theseus.md").is_file()
-    ctx = json.loads(p.stdout)["hookSpecificOutput"]
+    # first prompt: due (never pulled), so the pull starts in the background; it only records
+    assert _prompt(tmp_path, home, "s1") == ""
+    _until(lambda: (store / "standing" / "from-theseus.md").is_file())
+    # next prompt (pull not due again) names what the pull brought, without the event log
+    ctx = json.loads(_prompt(tmp_path, home, "s1"))["hookSpecificOutput"]
     assert ctx["hookEventName"] == "UserPromptSubmit"
     assert "standing/from-theseus.md" in ctx["additionalContext"]
-    assert "events/" not in ctx["additionalContext"]  # the event log is not memory
+    assert "events/" not in ctx["additionalContext"]
+    assert _prompt(tmp_path, home, "s1") == ""  # said once
 
-    # pulled just now: the next prompt within the interval does nothing
+    # not due: nothing more is pulled
     _other_machine_pushes(tmp_path, bare, "standing/later.md")
-    p = _prompt_sync(tmp_path, home)
-    assert p.returncode == 0 and p.stdout == ""
+    _prompt(tmp_path, home, "s1")
+    time.sleep(0.5)
     assert not (store / "standing" / "later.md").exists()
-    # once the interval has passed it pulls again
-    p = _prompt_sync(tmp_path, home, every="0")
-    assert (store / "standing" / "later.md").is_file()
-    assert "standing/later.md" in p.stdout
+
+    # another session here commits: the first session hears of it on its next prompt
+    assert _prompt(tmp_path, home, "s2") == ""  # a new session only records
+    (store / "standing" / "local.md").write_text("y\n", encoding="utf-8")
+    git(store, "add", "-A")
+    git(store, "commit", "-q", "-m", "local")
+    assert "standing/local.md" in _prompt(tmp_path, home, "s1")
+    assert "standing/local.md" in _prompt(tmp_path, home, "s2")
 
 
-def test_a_prompt_with_nothing_new_or_no_origin_says_nothing(tmp_path: Path):
-    home = tmp_path / "home"
-    store = home / ".claude" / "memory"
-    store.mkdir(parents=True)
-    (store / "ROUTER.md").write_text("# router\n", encoding="utf-8", newline="\n")
-    init(store)  # no origin: sync is off
-    p = _prompt_sync(tmp_path, home, every="0")
-    assert p.returncode == 0 and p.stdout == ""
+def test_a_prompt_without_an_origin_never_pulls(tmp_path: Path):
+    home, store = _home_with_store(tmp_path)
+    init(store)
+    assert _prompt(tmp_path, home, "s1", MEM_SYNC_EVERY="0") == ""
     assert not (storegit.git_dir(store) / "last-pull").exists()
-    bare = tmp_path / "origin.git"
-    plain_git("init", "-q", "--bare", str(bare))
-    git(store, "remote", "add", "origin", str(bare))
-    git(store, "push", "-q", "-u", "origin", "HEAD:main")
-    git(store, "branch", "-q", "--set-upstream-to=origin/main")
-    p = _prompt_sync(tmp_path, home, every="0")  # origin, but nothing new
-    assert p.returncode == 0 and p.stdout == ""
-    assert (storegit.git_dir(store) / "last-pull").is_file()
+
+
+def _fake_venv(tmp_path: Path) -> Path:
+    """A venv whose `mem` records its argv and stdin, so a test sees what reached Python."""
+    shim = shim_without_uv(tmp_path)
+    venv = tmp_path / "c" / "claude-hybrid-memory" / "venv"
+    (venv / "bin").mkdir(parents=True)
+    log = tmp_path / "reached.txt"
+    m = venv / "bin" / "mem"
+    m.write_text(f'#!/bin/sh\n{{ echo "$*"; cat; }} >> "{log.as_posix()}"\n', newline="\n")
+    m.chmod(0o755)
+    # the root the shim computes for itself (`pwd -P` of the plugin dir), as the stamp holds it
+    p = subprocess.run(
+        ["sh", "-c", 'cd "$1" && pwd -P', "sh", shim.parent.parent.as_posix()],
+        capture_output=True,
+        text=True,
+    )
+    (venv / ".plugin-root").write_text(p.stdout.strip() + "\n", newline="\n")
+    return log
+
+
+def test_post_tool_reaches_python_only_when_the_payload_names_memory(tmp_path: Path):
+    home, _ = _home_with_store(tmp_path)
+    log = _fake_venv(tmp_path)
+    other = json.dumps({"tool_name": "Read", "tool_input": {"file_path": "/repo/src/a.py"}})
+    assert _hook(tmp_path, home, "post-tool", other).returncode == 0
+    assert not log.exists()
+    mem = json.dumps(
+        {"tool_name": "Read", "tool_input": {"file_path": "/h/.claude/memory/ROUTER.md"}}
+    )
+    assert _hook(tmp_path, home, "post-tool", mem).returncode == 0
+    assert log.read_text() == "hook post-tool\n" + mem + "\n"
+    # a store set by env may be named anything: everything goes through
+    _hook(tmp_path, home, "post-tool", other, CLAUDE_MEMORY_STORE=str(tmp_path / "s"))
+    assert other in log.read_text()
