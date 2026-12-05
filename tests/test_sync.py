@@ -276,4 +276,67 @@ def test_sessions_starting_together_do_not_race_on_the_pull(tmp_path: Path):
     gd = storegit.git_dir(store)
     _until(lambda: (store / "standing" / "from-theseus.md").is_file())
     _until(lambda: not (gd / "sync.lock").exists())
-    assert not (gd / "sync.log").exists()
+    assert not (gd / "sync.log").exists() or not (gd / "sync.log").read_text()  # empty = clean push
+
+
+def _commit_at(repo: Path, when: int, msg: str) -> None:
+    """Commit all of `repo` with author and committer time `when` (a store or a clone)."""
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_DATE": f"{when} +0000",
+        "GIT_COMMITTER_DATE": f"{when} +0000",
+    }
+    gd = storegit.git_dir(repo)
+    base = ["git", "--git-dir", str(gd), "--work-tree", str(repo)] if gd.is_dir() else ["git"]
+    for args in (
+        ["add", "-A"],
+        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", msg],
+    ):
+        subprocess.run([*base, *args], cwd=repo, env=env, check=True, capture_output=True)
+
+
+def _start_and_settle(tmp_path: Path, home: Path, store: Path, sid: str) -> None:
+    gd = storegit.git_dir(store)
+    p = _hook(tmp_path, home, "session-start", json.dumps({"session_id": sid}))
+    assert p.returncode == 0
+    _until(lambda: (gd / "last-pull").exists() and not (gd / "sync.lock").exists())
+    time.sleep(0.3)
+    _until(lambda: not (gd / "sync.lock").exists())
+
+
+@pytest.mark.parametrize("local_newer", [True, False])
+def test_a_conflict_is_resolved_by_the_newer_side_and_reported(tmp_path: Path, local_newer: bool):
+    home, store = _home_with_store(tmp_path)
+    (store / "standing").mkdir()
+    (store / "standing" / "x.md").write_text("base\n", encoding="utf-8")
+    bare = tmp_path / "origin.git"
+    with_origin(store, bare)  # commits x.md and pushes
+    t = 1_800_000_000
+    other = tmp_path / "other"
+    plain_git("clone", "-q", str(bare), str(other))
+    if local_newer:  # the other machine deletes it first; this one edits it later
+        (other / "standing" / "x.md").unlink()
+    else:  # this one edits first; the other machine edits it later
+        (other / "standing" / "x.md").write_text("remote\n", encoding="utf-8")
+    _commit_at(other, t + (0 if local_newer else 100), "other")
+    plain_git("-C", str(other), "push", "-q", "origin", "HEAD:main")
+    (store / "standing" / "x.md").write_text("local\n", encoding="utf-8")
+    _commit_at(store, t + (100 if local_newer else 0), "local")
+
+    gd = storegit.git_dir(store)
+    (gd / "last-pull").write_text(f"{int(time.time())}\n")  # this prompt must not pull yet
+    assert _prompt(tmp_path, home, "s1") == ""  # the session has seen this HEAD
+    time.sleep(1.1)  # conflicts are reported if logged after the session's last prompt
+    _start_and_settle(tmp_path, home, store, "s0")
+    gd = storegit.git_dir(store)
+    assert not (gd / "sync.log").exists() or not (gd / "sync.log").read_text()  # empty = clean push
+    assert not (gd / "rebase-merge").exists()
+    x = store / "standing" / "x.md"
+    assert x.read_text(encoding="utf-8") == ("local\n" if local_newer else "remote\n")
+    [line] = (gd / "conflicts.log").read_text(encoding="utf-8").splitlines()
+    assert line.split()[1:3] == ["standing/x.md", "local" if local_newer else "remote"]
+    _until(lambda: remote_head(bare) == git(store, "rev-parse", "HEAD").strip())  # pushed
+    ctx = json.loads(_prompt(tmp_path, home, "s1"))["hookSpecificOutput"]["additionalContext"]
+    assert "standing/x.md (kept the " in ctx and "mem restore standing/x.md --from" in ctx
+    assert "kept the newer version" in ctx
+    assert "kept the" not in _prompt(tmp_path, home, "s1")  # said once

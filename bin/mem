@@ -45,7 +45,7 @@ sync_store() {
   GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=8}"
   export GIT_SSH_COMMAND
   if git --git-dir="$gd" --work-tree="$st" -C "$st" pull -q --rebase --autostash \
-      >/dev/null 2>"$log.new"; then
+      >/dev/null 2>"$log.new" || resolve_rebase; then
     rm -f "$log" "$log.new"
     if [ -n "$(git --git-dir="$gd" rev-list '@{u}..HEAD' 2>/dev/null)" ]; then
       (git --git-dir="$gd" push -q origin HEAD >/dev/null 2>>"$log" </dev/null &)
@@ -57,6 +57,56 @@ sync_store() {
   fi
   rmdir "$gd/sync.lock" 2>/dev/null
 }
+
+# A pull whose rebase stopped on a conflict is finished without a person: for each conflicted
+# file the newer side wins (the local commit being replayed against the last upstream commit
+# that touched the file; a delete is a side like any other). Nothing is lost: the other version
+# stays in history, and each decision goes to <store>.git/conflicts.log as
+# "<epoch> <path> <kept: local|remote> <other commit>", which prompt-sync reports to every
+# session with the command that brings the other version back. Territory indexes touched by a
+# conflict are re-rendered from the files that won, and that is committed.
+resolve_rebase() {
+  in_rebase() { [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ]; }
+  g() { git --git-dir="$gd" --work-tree="$st" -C "$st" "$@"; }
+  in_rebase || return 1
+  rerender=
+  n=0
+  while in_rebase; do
+    n=$((n + 1))
+    [ "$n" -le 50 ] || return 1
+    for f in $(g diff --name-only --diff-filter=U); do
+      lt=$(g log -1 --format=%ct REBASE_HEAD 2>/dev/null)
+      rt=$(g log -1 --format=%ct HEAD -- "$f" 2>/dev/null)
+      if [ "${lt:-0}" -ge "${rt:-0}" ]; then
+        side=theirs rev=REBASE_HEAD keep=local other=$(g rev-parse --short HEAD)
+      else
+        side=ours rev=HEAD keep=remote other=$(g rev-parse --short REBASE_HEAD)
+      fi
+      if g cat-file -e "$rev:$f" 2>/dev/null; then
+        g checkout -q --"$side" -- "$f" && g add -- "$f" || return 1
+      else
+        g rm -q -f -- "$f" >/dev/null || return 1
+      fi
+      echo "$(date +%s) $f $keep $other" >> "$gd/conflicts.log"
+      case $f in territories/*/*/*) t=${f#territories/}; rerender="$rerender ${t%/*}" ;; esac
+    done
+    [ -z "$(g diff --name-only --diff-filter=U)" ] || return 1
+    # a commit the resolution emptied is dropped: its change is already upstream
+    GIT_EDITOR=true g rebase --continue >/dev/null 2>&1 ||
+      { [ -z "$(g diff --name-only --diff-filter=U)" ] && in_rebase &&
+        GIT_EDITOR=true g rebase --skip >/dev/null 2>&1; } || in_rebase || return 1
+  done
+  if [ -n "$rerender" ]; then
+    for t in $(printf '%s\n' $rerender | sort -u); do
+      "$root/bin/mem" render "$t" >/dev/null 2>&1
+    done
+    [ -z "$(g status --porcelain -- territories)" ] ||
+      "$root/bin/mem" commit -m "sync: re-render indexes after an auto-resolved conflict" \
+        >/dev/null 2>&1
+  fi
+  return 0
+}
+
 # At session start the pull runs in the background too, so no session waits on the network.
 # The session's HEAD before the pull goes to seen/<session id> (unless a resumed session already
 # has one), so its first prompt names what the pull brought (prompt-sync, below).
@@ -69,7 +119,7 @@ if [ "${1:-}" = hook ] && [ "${2:-}" = session-start ] && [ -z "${CLAUDE_MEMORY_
       sed -n 's/.*"session_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p' | head -n 1)
     head=$(git --git-dir="$gd" rev-parse -q --verify HEAD 2>/dev/null)
     if [ -n "$sid" ] && [ -n "$head" ] && ! [ -f "$gd/seen/$sid" ]; then
-      mkdir -p "$gd/seen" && printf '%s\n' "$head" > "$gd/seen/$sid"
+      mkdir -p "$gd/seen" && printf '%s\n%s\n' "$head" "$(date +%s)" > "$gd/seen/$sid"
     fi
     date +%s > "$gd/last-pull"
     (sync_store) </dev/null >/dev/null 2>&1 &
@@ -88,16 +138,26 @@ if [ "${1:-}" = hook ] && [ "${2:-}" = prompt-sync ]; then
   [ -d "$gd" ] || exit 0
   sid=$(sed -n 's/.*"session_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p' | head -n 1)
   # What changed since this session's last prompt, read before a pull starts below.
+  # The seen file holds that HEAD and the time of that prompt, which also picks the conflicts
+  # (conflicts.log, from resolve_rebase) this session has not been told of.
   files=
+  conflicts=
+  now=$(date +%s)
   head=$(git --git-dir="$gd" rev-parse -q --verify HEAD 2>/dev/null)
   if [ -n "$sid" ] && [ -n "$head" ]; then
     mkdir -p "$gd/seen"
     seen=
-    [ -f "$gd/seen/$sid" ] && IFS= read -r seen < "$gd/seen/$sid"
-    printf '%s\n' "$head" > "$gd/seen/$sid"
+    since=
+    [ -f "$gd/seen/$sid" ] && { IFS= read -r seen; IFS= read -r since; } < "$gd/seen/$sid"
+    printf '%s\n%s\n' "$head" "$now" > "$gd/seen/$sid"
     if [ -n "$seen" ] && [ "$seen" != "$head" ]; then
       files=$(git --git-dir="$gd" diff --name-only "$seen" "$head" 2>/dev/null |
         grep -v '^events/' | head -n 20 | sed 's/[\\"]//g' | tr '\n' ' ')
+    fi
+    case $since in '' | *[!0-9]*) since=$now ;; esac
+    if [ -n "$seen" ] && [ -f "$gd/conflicts.log" ]; then
+      conflicts=$(awk -v t="$since" '$1 > t { printf "%s (kept the %s version; the other: mem restore %s --from %s); ", $2, $3, $2, $4 }' \
+        "$gd/conflicts.log" | sed 's/[\\"]//g')
     fi
   fi
   last=0
@@ -111,8 +171,9 @@ if [ "${1:-}" = hook ] && [ "${2:-}" = prompt-sync ]; then
       find "$gd/seen" -type f -mtime +7 -exec rm -f {} + 2>/dev/null
     ) </dev/null >/dev/null 2>&1 &
   fi
-  [ -n "$files" ] || exit 0
+  [ -n "$files$conflicts" ] || exit 0
   msg="# MEMORY SYNC\\n\\nMemory in ~/.claude/memory changed since your last prompt (pulled from another machine, or written by another session here; skip your own): $files\\n\\nThe always-loaded layer in your context and any memory file you read earlier may predate this: re-read a changed file before relying on it."
+  [ -z "$conflicts" ] || msg="$msg\\n\\nTwo machines changed the same memory, and the sync kept the newer version: $conflicts If the two should be merged rather than one kept, bring the other back with the command shown and merge them."
   printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' "$msg"
   exit 0
 fi

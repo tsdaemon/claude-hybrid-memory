@@ -78,6 +78,12 @@ background as well, after recording the session's HEAD, so its first prompt name
 in. The post-tool hook is `async` (it only logs, so Claude does not wait on it) and drops a
 payload without the word `memory` in sh, before Python starts (~300 ms on Windows). Two machines append to the same monthly event log, so give
 the store a `.gitattributes` with `events/*.jsonl merge=union`, or their rebases conflict there.
+A rebase that stops on a conflict is finished without a person: per file the newer side wins
+(a delete counts as a side), the other version stays in history, and the decision goes to
+`~/.claude/memory.git/conflicts.log`; each session's next prompt names the file and the
+`mem restore <path> --from <commit>` that brings the other version back, so the session can
+merge the two when one was not meant to replace the other. Indexes of the territories involved
+are re-rendered from the files that won.
 Only the real store syncs, never a scratch or check copy. A failure goes to
 `~/.claude/memory.git/sync.log` and the session-start status names it. `MACHINE.md` holds
 this machine's facts, so gitignore it in a shared store and keep one per machine.
