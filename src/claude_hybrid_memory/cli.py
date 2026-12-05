@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import sys
 
-HOOKS = ("session-start", "post-tool", "session-end")
+HOOKS = ("session-start", "prompt-sync", "post-tool", "session-end")
 
 
 def _hook(args: list[str], t0: float | None = None) -> int:
@@ -68,6 +68,8 @@ def _hook(args: list[str], t0: float | None = None) -> int:
             from claude_hybrid_memory.hooks import session_start
 
             return session_start.main()
+        if args == ["prompt-sync"]:
+            return 0  # bin/mem does the pull itself, in sh; nothing is left for Python
         if args == ["post-tool"]:
             from claude_hybrid_memory.hooks import post_tool
 

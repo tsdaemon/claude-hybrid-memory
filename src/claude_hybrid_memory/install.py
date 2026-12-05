@@ -49,6 +49,7 @@ TEMPLATES = ("MACHINE.md", "GATES.md", "ROUTER.md", "RETRO.md")
 # the two together), and what the pre-plugin settings.json entries ran.
 HOOKS = {
     "SessionStart": ("startup|resume|clear|compact", "session-start"),
+    "UserPromptSubmit": (None, "prompt-sync"),
     "PostToolUse": ("Read|Write|Edit|Bash|PowerShell", "post-tool"),
     "SessionEnd": (None, "session-end"),
 }

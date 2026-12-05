@@ -44,8 +44,10 @@ def test_hooks_json_runs_each_mem_hook_through_the_shim():
         [hook] = group["hooks"]
         assert hook["command"] == f'"${{CLAUDE_PLUGIN_ROOT}}/bin/mem" hook {name}'
         assert install.is_ours(hook, name)  # so `mem install` would know it for its own
-        # session start may build the venv on first run; the others fire constantly
-        assert hook["timeout"] == (60 if event == "SessionStart" else 10)
+        # session start may build the venv on first run; a prompt may wait on a pull; the
+        # others fire constantly
+        want = {"SessionStart": 60, "UserPromptSubmit": 15}.get(event, 10)
+        assert hook["timeout"] == want
 
 
 def test_no_directory_a_plugin_would_misread():

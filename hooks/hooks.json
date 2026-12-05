@@ -1,5 +1,5 @@
 {
-  "description": "hybrid-memory: render and report the memory layer at session start, log memory reads and writes, commit the store at session end. Each fails open.",
+  "description": "hybrid-memory: render and report the memory layer at session start, pull again in long sessions, log memory reads and writes, commit the store at session end. Each fails open.",
   "hooks": {
     "SessionStart": [
       {
@@ -10,6 +10,17 @@
             "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/mem\" hook session-start",
             "timeout": 60,
             "statusMessage": "Loading memory router"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/mem\" hook prompt-sync",
+            "timeout": 15
           }
         ]
       }
