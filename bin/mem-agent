@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""The memory hooks for agents other than Claude Code: `mem-agent codex|antigravity <event>`.
+
+Each agent sends its own hook payload on stdin. This turns it into the one `bin/mem` expects from
+Claude Code, runs the same hook, and turns the answer back into what the agent reads. Two things
+Claude Code does by itself are done here:
+
+- it auto-loads the territory index of the project (the silo symlink): session-start appends it;
+- it runs SessionEnd with time to commit. Codex gives that event 3 s at most and Antigravity has
+  none, so `stop` (end of a turn) commits in the background, and only when a memory changed.
+
+The always-loaded layer (ALWAYS.md) reaches both through their global instructions file, which
+`harness/install.sh` links to it. Stdlib only. Fails open: an error prints nothing and exits 0.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(os.path.realpath(__file__)).parent.parent
+MEM = str(ROOT / "bin" / "mem")
+STORE = Path(os.environ.get("CLAUDE_MEMORY_STORE", Path.home() / ".claude" / "memory"))
+CLAUDE_EVENT = {"session-start": "SessionStart", "prompt": "UserPromptSubmit"}
+READS = {"read_file", "view_file"}
+EDITS = {"write_file", "edit_file", "write_to_file", "replace_file_content"}
+PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add) File: (.+?)\s*$", re.M)
+
+
+def mem(args: list[str], payload: dict, cwd: str) -> str:
+    """The additionalContext `mem hook ...` answers with, or ""."""
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": cwd}
+    r = subprocess.run(
+        [MEM, "hook", *args], input=json.dumps(payload), env=env, capture_output=True, text=True,
+        timeout=55, check=False,
+    )  # fmt: skip
+    try:
+        return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
+def territory_index(cwd: str) -> str:
+    """The MEMORY.md of the territory `cwd` belongs to, which Claude Code would have loaded."""
+    sys.path.insert(0, str(ROOT / "src"))
+    from claude_hybrid_memory.hooks.session_start import territory_for
+
+    terr, known = territory_for(Path(cwd), STORE)
+    if not terr or terr not in known:
+        return ""
+    f = STORE / "territories" / terr / "MEMORY.md"
+    return f"# TERRITORY MEMORY ({f}; its files are beside it)\n\n{f.read_text(encoding='utf-8')}"
+
+
+def tool_calls(agent: str, data: dict) -> list[dict]:
+    """The Claude Code tool calls a Codex or Antigravity one amounts to, for usage logging."""
+    if agent == "codex":
+        name, args = data.get("tool_name", ""), data.get("tool_input") or {}
+        command = str(args.get("command") or "")
+        if name == "Bash":
+            return [{"tool_name": "Bash", "tool_input": {"command": command}}]
+        if name == "apply_patch":
+            return [
+                {"tool_name": "Edit", "tool_input": {"file_path": p}}
+                for p in PATCH_FILE.findall(command)
+            ]
+        return []
+    call = data.get("toolCall") or {}
+    name, args = call.get("name", ""), call.get("args") or {}
+    if name == "run_command":
+        command = str(args.get("CommandLine") or args.get("command") or "")
+        return [{"tool_name": "Bash", "tool_input": {"command": command}}]
+    tool = "Read" if name in READS else "Edit" if name in EDITS else ""
+    # the path argument's name differs between versions: take the one that is a markdown file
+    paths = [v for v in args.values() if isinstance(v, str) and v.endswith(".md") and "\n" not in v]
+    return [{"tool_name": tool, "tool_input": {"file_path": p}} for p in paths[:1] if tool]
+
+
+def commit_if_changed(payload: dict, cwd: str) -> None:
+    """Commit (and so sync) in the background when a memory changed; usage events alone wait."""
+    git = ["git", f"--git-dir={STORE}.git", f"--work-tree={STORE}", "-C", str(STORE)]
+    out = subprocess.run(
+        [*git, "status", "--porcelain", "--", ".", ":!events"], capture_output=True, text=True,
+        timeout=10, check=False,
+    )  # fmt: skip
+    if not out.stdout.strip():
+        return
+    p = subprocess.Popen(
+        [MEM, "hook", "session-end"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True, text=True,
+        env={**os.environ, "CLAUDE_PROJECT_DIR": cwd},
+    )  # fmt: skip
+    if p.stdin:
+        p.stdin.write(json.dumps({**payload, "reason": "turn end"}))
+        p.stdin.close()
+
+
+def run(agent: str, event: str, data: dict) -> str:
+    """The context to give the model, after doing what `event` calls for."""
+    session = data.get("session_id") or data.get("conversationId") or ""
+    cwd = data.get("cwd") or next(iter(data.get("workspacePaths") or []), "") or os.getcwd()
+    base = {"session_id": session, "cwd": cwd}
+    if event == "session-start":
+        return "\n\n".join(t for t in (mem([event], base, cwd), territory_index(cwd)) if t)
+    if event == "prompt":
+        # Antigravity has no prompt event: the first model call of a turn stands in for it.
+        if agent == "antigravity" and int(data.get("invocationNum") or 0) > 1:
+            return ""
+        return mem(["prompt-sync"], base, cwd)
+    if event == "post-tool":
+        hints = (mem([event], {**base, **call}, cwd) for call in tool_calls(agent, data))
+        return "\n\n".join(h for h in hints if h)
+    if event == "stop":
+        commit_if_changed(base, cwd)
+    return ""
+
+
+def answer(agent: str, event: str, text: str) -> str:
+    """`text` as the agent's hook reads it."""
+    if agent == "antigravity":
+        # PostToolUse can only rewrite the tool's result, so a hint there has nowhere to go.
+        if not text or event not in CLAUDE_EVENT:
+            return "{}"
+        return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+    if not text:
+        return ""
+    name = CLAUDE_EVENT.get(event, "PostToolUse")
+    return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}})
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[0] not in ("codex", "antigravity"):
+        print(
+            "usage: mem-agent codex|antigravity session-start|prompt|post-tool|stop",
+            file=sys.stderr,
+        )
+        return 2
+    agent, event = argv
+    text = ""
+    try:
+        text = run(agent, event, json.loads(sys.stdin.read() or "{}"))
+    except Exception:  # never break a session over memory
+        pass
+    out = answer(agent, event, text)
+    if out:
+        print(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

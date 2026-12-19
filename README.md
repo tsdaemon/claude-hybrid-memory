@@ -118,6 +118,18 @@ mem install           # repair the store's setup if anything drifts
 
 The full list is in [`docs/commands.md`](docs/commands.md).
 
+## Codex and Antigravity
+
+The same store works in Codex and Google Antigravity. From a checkout, with the store set up:
+
+```sh
+harness/install.sh
+```
+
+It links the skills into `~/.agents/skills`, the always-loaded layer into each agent's global
+`AGENTS.md`, and writes their hooks, which run `bin/mem-agent`. Codex runs new hooks only after you
+trust them once with `/hooks`.
+
 ## Contributing
 
 A single-maintainer project, open in case the approach helps someone. Issues are welcome;
