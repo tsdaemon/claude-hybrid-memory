@@ -371,9 +371,9 @@ def test_a_commit_after_another_machine_pushed_still_reaches_origin(tmp_path: Pa
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CACHE_HOME": str(tmp_path / "c")}
     r = subprocess.run(sh(shim, "commit"), capture_output=True, text=True, env=env, input="")
     assert r.returncode == 0, r.stderr
-    assert "Not pushed yet" in r.stdout  # so a session does not report it as pushed
-    # the shim synced in the background: pulled the other machine's commit, then pushed
-    _until(lambda: remote_head(bare) == git(store, "rev-parse", "HEAD").strip())
+    assert "Not pushed yet" not in r.stdout
+    # Explicit commits must finish syncing before the sandbox exits.
+    assert remote_head(bare) == git(store, "rev-parse", "HEAD").strip()
     assert (store / "standing" / "from-theseus.md").is_file()
     files = plain_git("--git-dir", str(bare), "ls-tree", "-r", "--name-only", "main")
     assert "standing-local.md" in files and "standing/from-theseus.md" in files
